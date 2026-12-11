@@ -1,6 +1,6 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { getDatabaseStatus } from '../config/db';
-import { isSmtpConfigured } from '../services/emailService';
+import { isEmailConfigured } from '../services/emailService';
 import {
   ServiceError,
   cancelBooking,
@@ -23,7 +23,7 @@ apiRouter.get('/health', (_req: Request, res: Response) => {
     dbName: dbStatus.dbName,
     mongoConfigured: dbStatus.configured,
     ...(dbStatus.lastError ? { mongoError: dbStatus.lastError } : {}),
-    emailTransport: isSmtpConfigured() ? 'smtp' : 'preview-fallback',
+    emailTransport: isEmailConfigured() ? 'brevo' : 'preview-fallback',
     timestamp: new Date().toISOString(),
   });
 });

@@ -1,10 +1,13 @@
-import nodemailer from 'nodemailer';
 import { jsPDF } from 'jspdf';
 import type { ArenaEvent, BookingRecord } from '../../src/types/arena';
 import {
   buildTicketPdfFilename,
   getTicketGateLabel,
 } from '../../src/utils/ticketPassHelpers';
+
+export const BREVO_EMAIL_ENDPOINT = 'https://api.brevo.com/v3/smtp/email';
+const BREVO_TIMEOUT_MS = 10_000;
+const BASIC_EMAIL_REGEX = /^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/;
 
 export interface SendOtpEmailParams {
   to: string;
@@ -17,8 +20,27 @@ export interface SendOtpEmailParams {
 }
 
 export interface SendOtpEmailResult {
-  channel: 'smtp' | 'preview';
+  channel: 'brevo' | 'preview';
   delivered: boolean;
+}
+
+export interface BrevoSender {
+  email: string;
+  name?: string;
+}
+
+interface BrevoAttachment {
+  name: string;
+  content: string;
+}
+
+interface BrevoEmailPayload {
+  sender: BrevoSender;
+  to: Array<{ email: string; name?: string }>;
+  subject: string;
+  htmlContent: string;
+  textContent: string;
+  attachment?: BrevoAttachment[];
 }
 
 function escapeHtml(text: string): string {
@@ -30,28 +52,90 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-export function isSmtpConfigured(): boolean {
+export function parseSenderAddress(rawFrom?: string): BrevoSender | null {
+  const trimmed = rawFrom?.trim() || '';
+  if (!trimmed) {
+    return null;
+  }
+
+  const angleMatch = trimmed.match(/^(.*?)\s*<\s*([^<>]+)\s*>$/);
+  if (angleMatch) {
+    const rawName = angleMatch[1].trim().replace(/^["']|["']$/g, '').trim();
+    const email = angleMatch[2].trim();
+    if (!BASIC_EMAIL_REGEX.test(email)) {
+      return null;
+    }
+    return rawName ? { name: rawName, email } : { email };
+  }
+
+  if (!BASIC_EMAIL_REGEX.test(trimmed)) {
+    return null;
+  }
+
+  return { email: trimmed };
+}
+
+export function isEmailConfigured(): boolean {
   return Boolean(
-    process.env.SMTP_HOST?.trim() &&
-      process.env.SMTP_USER?.trim() &&
-      process.env.SMTP_PASS?.trim(),
+    process.env.BREVO_API_KEY?.trim() && parseSenderAddress(process.env.SMTP_FROM),
   );
 }
 
-function createSmtpTransport() {
-  const host = process.env.SMTP_HOST!.trim();
-  const port = Number(process.env.SMTP_PORT || 587);
-  const user = process.env.SMTP_USER!.trim();
-  const pass = process.env.SMTP_PASS!.trim();
+function sanitizeErrorText(text: string, apiKey: string): string {
+  let cleaned = text.trim();
+  if (apiKey) {
+    cleaned = cleaned.split(apiKey).join('[REDACTED]');
+  }
+  return cleaned.slice(0, 220);
+}
 
-  return nodemailer.createTransport({
-    host,
-    port,
-    secure: port === 465,
-    auth: { user, pass },
-    connectionTimeout: 6000,
-    greetingTimeout: 6000,
-  });
+async function sendBrevoEmail(payload: BrevoEmailPayload, apiKey: string): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(BREVO_EMAIL_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'api-key': apiKey,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(BREVO_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      throw new Error('Email service request timed out. Please try again.');
+    }
+    const rawMsg = err instanceof Error ? err.message : 'Unknown network error';
+    throw new Error(`Email service network error: ${sanitizeErrorText(rawMsg, apiKey)}`);
+  }
+
+  if (!response.ok) {
+    const rawBody = await response.text().catch(() => '');
+    let providerMessage = '';
+    if (rawBody) {
+      try {
+        const parsed = JSON.parse(rawBody) as { message?: string; code?: string };
+        providerMessage =
+          typeof parsed.message === 'string' && parsed.message.trim()
+            ? parsed.message.trim()
+            : rawBody;
+      } catch {
+        providerMessage = rawBody;
+      }
+    }
+
+    const safeReason = sanitizeErrorText(providerMessage || response.statusText || 'Request rejected', apiKey);
+    console.error('[Brevo Email Error]', response.status, safeReason);
+
+    if (response.status === 401 || response.status === 403) {
+      throw new Error('Email provider authentication failed. Check BREVO_API_KEY configuration.');
+    }
+    if (response.status === 400 || response.status === 422) {
+      throw new Error(`Email delivery rejected by provider: ${safeReason}`);
+    }
+    throw new Error(`Email provider error (${response.status}): ${safeReason}`);
+  }
 }
 
 export function generateTicketPassPdfBuffer(
@@ -258,16 +342,20 @@ export function generateTicketPassPdfBuffer(
 export async function sendBookingOtpEmail(
   params: SendOtpEmailParams,
 ): Promise<SendOtpEmailResult> {
-  if (!isSmtpConfigured()) {
+  const apiKey = process.env.BREVO_API_KEY?.trim() || '';
+  if (!apiKey) {
     return {
       channel: 'preview',
       delivered: false,
     };
   }
 
-  const user = process.env.SMTP_USER!.trim();
-  const from = process.env.SMTP_FROM?.trim() || user;
-  const transporter = createSmtpTransport();
+  const sender = parseSenderAddress(process.env.SMTP_FROM);
+  if (!sender) {
+    throw new Error(
+      'Sender email is not configured properly. Set SMTP_FROM to a verified Brevo sender address.',
+    );
+  }
 
   const safeName = escapeHtml(params.customerName);
   const safeVenue = escapeHtml(params.venue);
@@ -297,16 +385,24 @@ export async function sendBookingOtpEmail(
     </div>
   `;
 
-  await transporter.sendMail({
-    from,
-    to: params.to,
-    subject: `${params.otpCode} — Verify your ${params.venue} seat booking`,
-    text: textBody,
-    html: htmlBody,
-  });
+  await sendBrevoEmail(
+    {
+      sender,
+      to: [
+        {
+          email: params.to.trim(),
+          ...(params.customerName.trim() ? { name: params.customerName.trim() } : {}),
+        },
+      ],
+      subject: `${params.otpCode} — Verify your ${params.venue} seat booking`,
+      textContent: textBody,
+      htmlContent: htmlBody,
+    },
+    apiKey,
+  );
 
   return {
-    channel: 'smtp',
+    channel: 'brevo',
     delivered: true,
   };
 }
@@ -315,16 +411,21 @@ export async function sendBookingPassEmail(
   booking: BookingRecord,
   event: Pick<ArenaEvent, 'homeTeam' | 'awayTeam' | 'venue' | 'dateLabel' | 'tipoffTime'>,
 ): Promise<SendOtpEmailResult> {
-  if (!isSmtpConfigured()) {
+  const apiKey = process.env.BREVO_API_KEY?.trim() || '';
+  if (!apiKey) {
     return {
       channel: 'preview',
       delivered: false,
     };
   }
 
-  const user = process.env.SMTP_USER!.trim();
-  const from = process.env.SMTP_FROM?.trim() || user;
-  const transporter = createSmtpTransport();
+  const sender = parseSenderAddress(process.env.SMTP_FROM);
+  if (!sender) {
+    throw new Error(
+      'Sender email is not configured properly. Set SMTP_FROM to a verified Brevo sender address.',
+    );
+  }
+
   const pdfBuffer = generateTicketPassPdfBuffer(booking, event);
   const pdfFilename = buildTicketPdfFilename(booking.confirmationCode);
 
@@ -467,23 +568,30 @@ export async function sendBookingPassEmail(
     'Your Official Match Pass PDF is attached to this email.',
   ].join('\n');
 
-  await transporter.sendMail({
-    from,
-    to: booking.customerEmail,
-    subject: `Official Match Pass (${booking.confirmationCode}) — ${event.homeTeam} vs ${event.awayTeam}`,
-    text: textBody,
-    html: htmlBody,
-    attachments: [
-      {
-        filename: pdfFilename,
-        content: pdfBuffer,
-        contentType: 'application/pdf',
-      },
-    ],
-  });
+  await sendBrevoEmail(
+    {
+      sender,
+      to: [
+        {
+          email: booking.customerEmail.trim(),
+          ...(booking.customerName.trim() ? { name: booking.customerName.trim() } : {}),
+        },
+      ],
+      subject: `Official Match Pass (${booking.confirmationCode}) — ${event.homeTeam} vs ${event.awayTeam}`,
+      textContent: textBody,
+      htmlContent: htmlBody,
+      attachment: [
+        {
+          name: pdfFilename,
+          content: pdfBuffer.toString('base64'),
+        },
+      ],
+    },
+    apiKey,
+  );
 
   return {
-    channel: 'smtp',
+    channel: 'brevo',
     delivered: true,
   };
 }

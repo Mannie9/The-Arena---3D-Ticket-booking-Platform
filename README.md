@@ -17,7 +17,7 @@ An interactive full-stack **MERN (MongoDB, Express.js, React, Node.js)** + **Thr
    - Clicking an available seat smoothly transitions the camera to eye level above that exact seat—framing the row ahead, baskets, court markings, and live jumbotron—with 360-degree drag look-around, scroll-wheel FOV zoom, and arrow-key / button stepping across adjacent seats and rows.
 4. **Match-Pass Ticket Card with 5-Minute Email OTP Verification & PDF Pass Delivery**:
    - Clicking **Book Seat** opens an editorial Warm Ivory & Matte Carbon **Official Match Pass** ticket card (`TicketBookingCard`) with live pass-holder preview, subtotal + 8% arena fee calculation in `₹`, strict email validation, and a **6-digit email OTP verification** step.
-   - An HMAC-hashed 6-digit OTP is emailed via **Nodemailer SMTP** (or displayed in sandbox preview mode when `SMTP_*` is unconfigured) with a live **5-minute countdown timer**. If the 5-minute window expires or max attempts fail, the session locks and booking resets from the start.
+   - An HMAC-hashed 6-digit OTP is emailed over HTTPS via the **Brevo Transactional Email REST API** (compatible with Render's free tier where outbound SMTP ports are blocked; falls back to sandbox preview mode when `BREVO_API_KEY` is unconfigured) with a live **5-minute countdown timer**. If the 5-minute window expires or max attempts fail, the session locks and booking resets from the start.
    - Once verified, the server emails the same Warm Ivory & Matte Carbon **Official Match Pass** HTML + `.pdf` attachment automatically, and the confirmation screen presents **Download Ticket PDF** alongside **Back to Arena**.
    - Atomic double-booking prevention (`409 Conflict` if a seat is already reserved) and persistent booking + OTP audit storage in MongoDB.
    - **My Tickets** drawer (`BookingDrawer`) to review verified passes, download any ticket `.pdf`, jump back into booked seat POVs, or cancel reservations to release seats live.
@@ -41,7 +41,7 @@ An interactive full-stack **MERN (MongoDB, Express.js, React, Node.js)** + **Thr
 ## Technologies Used
 
 - **MongoDB & Mongoose**: Schemas & models (`ArenaEvent`, `ArenaBooking`, `ArenaBookingOtp`) with atomic `$nin` / `$addToSet` seat locking and automatic local JSON store fallback (`server/data/arena-db.json`) when `MONGODB_URI` is omitted.
-- **Express.js & Node.js + Nodemailer**: RESTful API server (`/api/events`, `/api/events/:eventId/seats`, `/api/bookings/request-otp`, `/api/bookings/verify-otp`, `/api/bookings/:bookingId`) with HMAC-SHA256 OTP verification, 5-minute expiry enforcement, and Nodemailer SMTP email delivery.
+- **Express.js & Node.js + Brevo REST API**: RESTful API server (`/api/events`, `/api/events/:eventId/seats`, `/api/bookings/request-otp`, `/api/bookings/verify-otp`, `/api/bookings/:bookingId`) with HMAC-SHA256 OTP verification, 5-minute expiry enforcement, and HTTPS email + PDF pass delivery via `https://api.brevo.com/v3/smtp/email`.
 - **React 19 & TypeScript**: Modular frontend components (`ArenaViewport3D`, `HudOverlay`, `TicketBookingCard`, `BookingDrawer`) with shared TypeScript contracts across client and server.
 - **Three.js (WebGL)**: Multi-material `InstancedMesh` rendering for 2,240 contoured seats, `RoomEnvironment` IBL lighting, procedural `CanvasTexture` court/LED/jumbotron/shot-clock graphics, and smooth cubic-eased camera flights.
 - **Tailwind CSS v4 & Motion**: Warm Ivory (`#f5f2eb`), Matte Carbon (`#12141a`), and Copper-Vermilion (`#ea580c`) editorial box-office UI with accessible dialogs and slide-over drawers.
@@ -59,7 +59,7 @@ An interactive full-stack **MERN (MongoDB, Express.js, React, Node.js)** + **Thr
 │   │   ├── Booking.ts               # Mongoose verified Booking & seat line-item schema
 │   │   └── BookingOtp.ts            # Mongoose 5-minute OTP session hold schema
 │   ├── services/
-│   │   ├── emailService.ts          # Nodemailer SMTP email sender + sandbox preview fallback
+│   │   ├── emailService.ts          # Brevo HTTPS REST API email & PDF pass sender + preview fallback
 │   │   ├── arenaService.ts          # Validation, OTP lifecycle, pricing, conflict checks, CRUD
 │   │   └── arenaService.test.ts     # Unit tests (node:test)
 │   └── routes/api.ts                # Express REST API endpoints & error handler
@@ -92,16 +92,17 @@ npm install
 ```
 
 ### 2. Configure Environment Variables
-Copy `.env.example` to `.env` and set your MongoDB, SMTP email, and OTP secret keys:
+Copy `.env.example` to `.env` and set your MongoDB, Brevo API, and OTP secret keys:
 ```bash
 cp .env.example .env
-# MONGODB_URI="mongodb+srv://<username>:<password>@<cluster>.mongodb.net/indian_pro_basketball"
-# SMTP_HOST="smtp.gmail.com"
-# SMTP_PORT=587
-# SMTP_USER="your-email@gmail.com"
-# SMTP_PASS="your-app-password"
+# MONGODB_URI="mongodb+srv://<username>:<password>@<cluster>.mongodb.net/"
+# MONGODB_DB_NAME="basketball_ticket_booking"
+# BREVO_API_KEY="xkeysib-..."
+# SMTP_FROM="Halden Arena <verified-sender@yourdomain.com>"
 # OTP_SECRET="random-secret-key"
 ```
+
+> **Render Free Tier Note**: Email delivery uses Brevo's HTTPS REST API (`https://api.brevo.com/v3/smtp/email`) over port `443` via native `fetch`, avoiding Render's blocked outbound SMTP ports (`25`, `465`, `587`). Make sure `SMTP_FROM` matches a verified sender in your Brevo account.
 
 ### 3. Run the Application
 **Development mode (Express API + Vite middleware on port 3000):**

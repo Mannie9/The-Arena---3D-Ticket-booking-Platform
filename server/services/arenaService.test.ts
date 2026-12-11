@@ -18,7 +18,14 @@ import { MONGODB_DB_NAME } from '../config/db';
 import { BookingModel } from '../models/Booking';
 import { apiRouter } from '../routes/api';
 import { ARENA_EVENTS } from '../../src/utils/arenaLayout';
-import { generateTicketPassPdfBuffer } from './emailService';
+import {
+  BREVO_EMAIL_ENDPOINT,
+  generateTicketPassPdfBuffer,
+  isEmailConfigured,
+  parseSenderAddress,
+  sendBookingOtpEmail,
+  sendBookingPassEmail,
+} from './emailService';
 import { buildTicketPdfFilename, getTicketGateLabel } from '../../src/utils/ticketPassHelpers';
 
 test('validateBookingInput rejects missing fields and invalid email', () => {
@@ -298,5 +305,166 @@ test('Express booking APIs support book, fetch, duplicate conflict, and delete l
     assert.equal(delJson.bookedSeatIds.includes('102-A-02'), false);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('parseSenderAddress parses display-name and plain email formats cleanly', () => {
+  assert.deepEqual(parseSenderAddress('Halden Arena <tickets@halden.in>'), {
+    name: 'Halden Arena',
+    email: 'tickets@halden.in',
+  });
+  assert.deepEqual(parseSenderAddress('"Halden Box Office" <boxoffice@halden.in>'), {
+    name: 'Halden Box Office',
+    email: 'boxoffice@halden.in',
+  });
+  assert.deepEqual(parseSenderAddress('tickets@halden.in'), {
+    email: 'tickets@halden.in',
+  });
+  assert.equal(parseSenderAddress('not-an-email'), null);
+  assert.equal(parseSenderAddress(''), null);
+});
+
+test('Brevo HTTPS REST API sends OTP and Match Pass PDF emails without SMTP', async () => {
+  const originalFetch = globalThis.fetch;
+  const prevApiKey = process.env.BREVO_API_KEY;
+  const prevFrom = process.env.SMTP_FROM;
+  const capturedRequests: Array<{
+    url: string;
+    headers: Record<string, string>;
+    body: Record<string, unknown>;
+  }> = [];
+
+  process.env.BREVO_API_KEY = 'xkeysib-test-secret-do-not-leak';
+  process.env.SMTP_FROM = 'Halden Arena <tickets@halden.in>';
+
+  try {
+    assert.equal(isEmailConfigured(), true);
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      capturedRequests.push({
+        url: String(input),
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify({ messageId: '<brevo-test-1>' }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const otpRes = await sendBookingOtpEmail({
+      to: 'fan@example.com',
+      customerName: 'Aarav Rao',
+      otpCode: '482910',
+      venue: 'Halden Arena',
+      eventTitle: 'Mumbai Titans vs Chennai Heat',
+      seatLabels: ['Section 102 · Row A · #2'],
+      expiresMinutes: 5,
+    });
+    assert.deepEqual(otpRes, { channel: 'brevo', delivered: true });
+
+    const passRes = await sendBookingPassEmail(
+      {
+        id: 'bk_brevo_test',
+        confirmationCode: 'IND-BREVO1',
+        eventId: ARENA_EVENTS[0].id,
+        eventTitle: ARENA_EVENTS[0].title,
+        eventDate: `${ARENA_EVENTS[0].dateLabel} · ${ARENA_EVENTS[0].tipoffTime}`,
+        seatIds: ['102-A-02'],
+        seats: [
+          {
+            seatId: '102-A-02',
+            sectionId: '102',
+            sectionName: 'Section 102',
+            tier: 'lower_bowl',
+            tierLabel: 'Lower Bowl',
+            row: 'A',
+            seatNumber: 2,
+            price: 310,
+          },
+        ],
+        customerName: 'Aarav Rao',
+        customerEmail: 'fan@example.com',
+        deliveryMethod: 'mobile',
+        emailVerified: true,
+        subtotal: 310,
+        serviceFee: 25,
+        totalAmount: 335,
+        status: 'confirmed',
+        createdAt: new Date().toISOString(),
+      },
+      ARENA_EVENTS[0],
+    );
+    assert.deepEqual(passRes, { channel: 'brevo', delivered: true });
+
+    assert.equal(capturedRequests.length, 2);
+    for (const req of capturedRequests) {
+      assert.equal(req.url, BREVO_EMAIL_ENDPOINT);
+      assert.equal(req.headers['api-key'], 'xkeysib-test-secret-do-not-leak');
+      assert.equal(req.headers['Content-Type'], 'application/json');
+      assert.deepEqual(req.body.sender, {
+        name: 'Halden Arena',
+        email: 'tickets@halden.in',
+      });
+    }
+
+    assert.match(String(capturedRequests[0].body.htmlContent), /482910/);
+    const attachments = capturedRequests[1].body.attachment as Array<{
+      name: string;
+      content: string;
+    }>;
+    assert.equal(attachments.length, 1);
+    assert.equal(attachments[0].name, 'IND-BREVO1-MatchPass.pdf');
+    assert.equal(
+      Buffer.from(attachments[0].content, 'base64').subarray(0, 4).toString('utf8'),
+      '%PDF',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevApiKey === undefined) delete process.env.BREVO_API_KEY;
+    else process.env.BREVO_API_KEY = prevApiKey;
+    if (prevFrom === undefined) delete process.env.SMTP_FROM;
+    else process.env.SMTP_FROM = prevFrom;
+  }
+});
+
+test('Brevo API failures return safe error messages without leaking credentials', async () => {
+  const originalFetch = globalThis.fetch;
+  const prevApiKey = process.env.BREVO_API_KEY;
+  const prevFrom = process.env.SMTP_FROM;
+  const secretKey = 'xkeysib-super-secret-value-999';
+
+  process.env.BREVO_API_KEY = secretKey;
+  process.env.SMTP_FROM = 'tickets@halden.in';
+
+  try {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ message: `Invalid key ${secretKey}` }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        sendBookingOtpEmail({
+          to: 'fan@example.com',
+          customerName: 'Aarav Rao',
+          otpCode: '123456',
+          venue: 'Halden Arena',
+          eventTitle: 'Mumbai Titans vs Chennai Heat',
+          seatLabels: ['Section 102 · Row A · #2'],
+          expiresMinutes: 5,
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        !err.message.includes(secretKey) &&
+        err.message.includes('authentication failed'),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevApiKey === undefined) delete process.env.BREVO_API_KEY;
+    else process.env.BREVO_API_KEY = prevApiKey;
+    if (prevFrom === undefined) delete process.env.SMTP_FROM;
+    else process.env.SMTP_FROM = prevFrom;
   }
 });

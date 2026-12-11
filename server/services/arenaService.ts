@@ -475,7 +475,7 @@ export async function requestBookingOtp(
     saveLocalDb(db);
   }
 
-  let emailRes: { channel: 'smtp' | 'preview'; delivered: boolean };
+  let emailRes: { channel: 'brevo' | 'preview'; delivered: boolean };
   try {
     emailRes = await sendBookingOtpEmail({
       to: cleanEmail,

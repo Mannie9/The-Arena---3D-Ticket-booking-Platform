@@ -102,7 +102,7 @@ export interface RequestBookingOtpResponse {
   maskedEmail: string;
   expiresAt: string;
   expiresInSeconds: number;
-  deliveryChannel: 'smtp' | 'preview';
+  deliveryChannel: 'brevo' | 'preview';
   previewOtp?: string;
 }
 
