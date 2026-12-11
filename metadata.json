@@ -1,0 +1,6 @@
+{
+  "name": "Halden Arena 3D Ticketing",
+  "description": "Interactive 3D basketball arena seat map, first-person sightline preview, and MERN stack ticket booking application.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
